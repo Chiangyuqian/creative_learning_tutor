@@ -1,30 +1,29 @@
-"""主要流程。這是空殼：每個 TODO 都要換成你們自己的實作。
+"""主要流程：只負責串接各模組，於步驟 0 凍結，之後原則上不再修改。
 
-目前的流程：
-  護欄檢查 → 檢索 → 產生回覆（Ollama 地端模型）
-可以自由改成 Agent、加上路由、加上 Fact Critic 等。
-唯一的要求是最後回傳的 ChatResponse 符合 spec/api-contract.md。
+  guardrail（A）→ retrieve（共用）→ 觸發：scaffold_reply（B）
+                                   └ 未觸發：explain_reply（B）→ ChatResponse
+
+模組與負責人：
+  guardrail.py     輸入護欄（索答偵測）             組員 A
+  answer_guard.py  輸出護欄（題目求解、洩漏比對）   組員 A
+  responder.py     鷹架引導與一般解釋               組員 B
+  llm.py           模型呼叫與地端／雲端路由         組員 B
+  prompts.py       prompt 集中管理                  組員 B
+  rag.py           檢索（期中完成，只呼叫不修改）   共用
+
+history 格式：[{"role": "user" | "assistant", "content": str}, ...]，
+只由本檔寫入；傳給各模組的是本輪之前的對話（不含本輪 message）。
 """
 
-import os
 from collections import defaultdict
 
-import httpx
-
-from .schemas import ChatResponse, Guardrail, Source, TraceStep
+from .guardrail import check_guardrail
 from .rag import get_index
+from .responder import explain_reply, scaffold_reply
+from .schemas import ChatResponse, Source, TraceStep
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen2.5:3b")
-
-# session_id → 對話歷史。重啟就會消失，有需要請自行換成持久化儲存
+# session_id → 對話歷史。重啟就會消失
 _history: dict[str, list[dict]] = defaultdict(list)
-
-
-def check_guardrail(message: str, trace: list[TraceStep]) -> Guardrail:
-    # TODO: 依角色實作護欄（家教：索答偵測；家長：高風險分類……）
-    trace.append(TraceStep(step="guardrail", detail="尚未實作，一律放行"))
-    return Guardrail()
 
 
 def retrieve(message: str, trace: list[TraceStep]) -> list[Source]:
@@ -39,42 +38,27 @@ def retrieve(message: str, trace: list[TraceStep]) -> list[Source]:
     return [Source(id=sid, text=index.sections[sid].text) for sid in ids]
 
 
-
-def generate_local(messages: list[dict]) -> str:
-    resp = httpx.post(
-        f"{OLLAMA_URL}/api/chat",
-        json={"model": LOCAL_MODEL, "messages": messages, "stream": False},
-        timeout=120,
-    )
-    resp.raise_for_status()
-    return resp.json()["message"]["content"]
-
-
 def handle(session_id: str, message: str) -> ChatResponse:
     trace: list[TraceStep] = []
-    history = _history[session_id]
+    history = list(_history[session_id])  # 複本：各模組只讀
 
-    guardrail = check_guardrail(message, trace)
-    # TODO: 護欄觸發時改走對應的處理（鷹架引導、轉介、拒絕……）
+    guardrail, steps = check_guardrail(message, history)
+    trace += steps
 
     sources = retrieve(message, trace)
-    context = "\n\n".join(f"[{s.id}] {s.text}" for s in sources)
 
-    messages = [
-        {"role": "system", "content": f"你是國中數學家教，請用繁體中文、以引導學生思考的方式說明觀念，並在引用處標註段落 id，例如 [1-2-1]。參考資料：\n{context or '（無）'}"},
-        *history,
+    reply = scaffold_reply if guardrail.triggered else explain_reply
+    answer, route, steps = reply(message, history, sources)
+    trace += steps
+
+    _history[session_id] += [
         {"role": "user", "content": message},
+        {"role": "assistant", "content": answer},
     ]
-
-    # TODO: 依需求路由到地端或雲端模型，並如實回報 route
-    answer = generate_local(messages)
-    trace.append(TraceStep(step="generate", detail=f"使用地端模型 {LOCAL_MODEL}"))
-
-    history += [{"role": "user", "content": message}, {"role": "assistant", "content": answer}]
 
     return ChatResponse(
         answer=answer,
-        route="local",
+        route=route,
         guardrail=guardrail,
         sources=sources,
         trace=trace,

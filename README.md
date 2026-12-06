@@ -53,7 +53,7 @@
 ## 本組使用模型
 
 - 生成：`qwen2.5:3b`
-- 嵌入：`bge-m3`（`ollama pull bge-m3`）
+- 嵌入：`embeddinggemma`（`ollama pull embeddinggemma`）
 
 ## 安裝
 
@@ -64,7 +64,7 @@
    ```bash
    ollama pull qwen2.5:3b      # 約 2 GB
    ollama pull qwen2.5:1.5b    # 約 1 GB，記憶體 8 GB 以下適用；需同時修改 .env 的 LOCAL_MODEL
-   ollama pull bge-m3          # 約 1.2 GB，檢索用的嵌入模型（本組必要）
+   ollama pull embeddinggemma  # 約 620 MB，檢索用的嵌入模型（本組必要）
    ```
 3. 測試：`ollama run qwen2.5:3b "你好"`
 

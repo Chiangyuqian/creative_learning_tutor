@@ -32,7 +32,7 @@ CHUNK_SIZE = 200
 CHUNK_OVERLAP = 50
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-EMBED_MODEL = os.environ.get("EMBED_MODEL", "bge-m3")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "embeddinggemma")
 TOP_K = int(os.environ.get("TOP_K", "3"))
 RAG_VERSION = os.environ.get("RAG_VERSION", "B").upper()
 CACHE_DIR = Path(os.environ.get("CACHE_DIR") or Path(__file__).resolve().parents[1] / ".cache")

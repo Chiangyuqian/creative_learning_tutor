@@ -14,7 +14,7 @@ from typing import Literal
 import httpx
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen2.5:3b")
+LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "llama3.2:3b")
 
 Route = Literal["local", "api"]
 

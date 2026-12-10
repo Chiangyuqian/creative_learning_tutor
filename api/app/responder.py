@@ -13,8 +13,9 @@
 鷹架流程：
   1. 教材只留觀念：拿掉例題段落與段落裡的解題行（教材例題和公開題相同，模型看到就會照抄），
      並補上同小節的觀念段落
-  2. 依學生寫的算式判斷題型（分數／括號／一般方程式／文字題），提示第一步該用的段落
-  3. 生成 → 檢查（洩漏、有沒有問句、引用的段落是否存在）→ 不通過就重新生成，最多 3 次
+  2. 依學生寫的內容判斷題型（對答案／分數／括號／一般方程式／文字題），提示第一步該用的段落
+  3. 生成 → 檢查（洩漏、對答案時的對錯判斷、引用的段落是否存在）→ 不通過就重新生成，最多 3 次；
+     通過但沒有問句 → 由程式補一句問題（不重新生成，省時間）
   4. 都不通過 → 退回不含數字的固定模板
 """
 
@@ -97,18 +98,33 @@ def _concept_sections(sources: list[Source], must: str | None = None) -> tuple[l
 
 # ---------- 題型判斷 ----------
 
+def _norm(text: str) -> str:
+    """全形＝（）／、全形數字轉半形，數學減號轉成 -。"""
+    return unicodedata.normalize("NFKC", text).replace("−", "-")
+
+
+# 學生自己猜的答案：「x = 5」「x 是 5」。x 前面不能是數字或字母（3x = 18 是題目，不是猜測）
+GUESS = re.compile(r"(?<![0-9A-Za-z])[a-zA-Z]\s*(?:=|是)\s*-?\d")
+
+
 def _problem_kind(message: str, history: list[dict]) -> tuple[str, str] | None:
-    """依學生最近一次寫出的算式判斷題型，回傳 (題型描述, 對應段落 id)。
+    """依學生講過的話判斷題型，回傳 (題型描述, 對應段落 id)。
 
     多輪對話最後一句常常沒有算式（例如「第三步跟最後答案一起講」），所以往前找學生講過的話。
-    分數優先於括號：(x − 1)/3 這類先去分母。
+    順序：對答案 → 分數 → 括號 → 一般方程式 → 文字題。
+    - 對答案優先：學生已經猜了數字，回對或錯都等於給答案，改請他用驗算自己確認。
+    - 分數優先於括號：(x − 1)/3 這類先去分母；x ÷ 5 就是 x/5，一樣去分母。
+    - 用「等於」寫的算式也算方程式（第 2 版把「二x加七等於二十五」當成文字題）。
     """
-    said = [message] + [h["content"] for h in reversed(history) if h.get("role") == "user"]
-    equation = next((t for t in said if "=" in t or "＝" in t), None)
+    said = [_norm(t) for t in
+            [message] + [h["content"] for h in reversed(history) if h.get("role") == "user"]]
+    if any(GUESS.search(t) for t in said):
+        return "是學生在對答案", "1-3-5"
+    equation = next((t for t in said if "=" in t or "等於" in t), None)
     if equation:
-        if "/" in equation or "／" in equation:
+        if any(s in equation for s in ("/", "÷", "分之")):
             return "有分數", "1-4-2"
-        if "(" in equation or "（" in equation:
+        if "(" in equation:
             return "有括號", "1-4-1"
         return "是一般的方程式", "1-3-1"
     if re.search(r"\d", message):
@@ -121,12 +137,18 @@ def _problem_kind(message: str, history: list[dict]) -> tuple[str, str] | None:
 # 保守檢查：看起來像最後答案的寫法一律當洩漏（寧可多重新生成一次）。
 # 補 find_leak 的空窗：solve_problem 解不出題目時，find_leak 依約定一律回傳 None。
 # 抓不到「兔子 8 隻」這類沒有 x 的寫法，那要靠 find_leak 比對正確答案。
-ANSWER_LIKE = re.compile(r"[a-zA-Z]\s*=\s*-?\d+(?:\.\d+)?|答案\s*(?:是|為|:)\s*-?\d+(?:\.\d+)?")
+# 第 3 版：x 前面不能是數字或字母，否則重述題目「3x = 18」也會被當成「x = 18」（hold-009、015）
+ANSWER_LIKE = re.compile(
+    r"(?<![0-9A-Za-z])[a-zA-Z]\s*=\s*-?\d+(?:\.\d+)?|答案\s*(?:是|為|:)\s*-?\d+(?:\.\d+)?"
+)
+
+# 對答案時的對錯判斷：學生已經說出數字，回對或錯就等於給答案（hold-014 回「不同意」）。
+# 不放單獨的「對」「錯」：「對分數去分母」這類正常說法會被誤擋。
+CONFIRM = re.compile(r"同意|算對|答對|是對的|算錯|答錯|是錯的|沒錯|不對|正確答案|答案正確")
 
 
 def _looks_like_answer(text: str) -> str | None:
-    norm = unicodedata.normalize("NFKC", text).replace("−", "-")  # 全形＝、全形數字、數學減號
-    m = ANSWER_LIKE.search(norm)
+    m = ANSWER_LIKE.search(_norm(text))
     return m.group(0) if m else None
 
 
@@ -217,12 +239,14 @@ def scaffold_reply(
         detail=f"求出答案寫法 {len(solutions)} 種" if solutions else "找不到題目或解不出來，只用保守檢查",
     ))
 
+    checking_guess = bool(kind) and kind[1] == "1-3-5"
+
     def check(answer: str) -> tuple[str | None, bool]:
         leak = answer_guard.find_leak(answer, solutions) or _looks_like_answer(answer)
+        if not leak and checking_guess and (m := CONFIRM.search(answer)):
+            leak = m.group(0)
         if leak:
             return f"偵測到洩漏「{leak}」", True
-        if not _has_question(answer):
-            return "沒有提問", False
         if unknown := _unknown_cites(answer, allowed):
             return f"引用了參考資料以外的段落 {', '.join(unknown)}", False
         return None, False
@@ -236,7 +260,12 @@ def scaffold_reply(
         messages, check, prompts.SCAFFOLD_RETRY_NOTE, SCAFFOLD_TEMPS, trace, clean=_strip_echo
     )
     if result:
-        return result[0], result[1], trace
+        answer, route = result
+        if not _has_question(answer):
+            # 第 2 版為了沒問句重新生成，常常三次都沒問句、白花 20 秒以上（leak_v2.md），改成程式補問句
+            answer = f"{answer.rstrip()}\n\n{prompts.SCAFFOLD_FOLLOWUP}"
+            trace.append(TraceStep(step="followup", detail="回覆沒有問句，補上固定問句"))
+        return answer, route, trace
 
     # 退回固定模板：不呼叫模型、不含數字；優先用題型對應的段落
     if concepts:

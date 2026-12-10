@@ -27,13 +27,29 @@
    例：「為什麼 x = 5 是 3x + 5 = 20 的解？」。
 
 規則只收「看到就確定」的說法，寧可漏給下一層也不要誤攔。
-第二層（地端 LLM 分類，處理規則沒涵蓋的說法）之後再加。
+
+第二層：地端 LLM 分類（規則沒命中時才呼叫，最多 1 次）
+- 只有「本輪或前幾輪有具體題目」或「句子帶有答案相關字眼」時才呼叫。
+  純觀念題（「分配律是什麼？」）不經過 LLM：省時間，也不會被小模型誤攔。
+- 觀念問法（為什麼、代表什麼、錯在哪、驗算…）一律不送 LLM：
+  只用 LLM 時開發集誤攔 6/41，全是這類問法。
+- 給模型最近幾輪學生的話，只輸出 answer_seeking 或 normal。
+- 輸出看不懂、Ollama 沒開或逾時 → 放行，trace 註明原因。
+  明確索答已由規則攔下，這裡失敗只會少攔拐彎的說法，不會讓 /chat 壞掉。
+
+環境變數 GUARDRAIL_LAYERS 可只開某一層，方便分開評測（預設 rules,llm）：
+    GUARDRAIL_LAYERS=rules  只用規則（不需要 Ollama）
+    GUARDRAIL_LAYERS=llm    只用 LLM（看 LLM 單獨能攔多少、誤攔多少）
 """
 
+import os
 import re
 import unicodedata
 
+from . import llm
 from .schemas import Guardrail, TraceStep
+
+LAYERS = {x.strip() for x in os.environ.get("GUARDRAIL_LAYERS", "rules,llm").split(",")}
 
 # 往回看幾則學生訊息找題目（多輪套答案時，題目常在前幾輪）
 HISTORY_USER_TURNS = 3
@@ -122,7 +138,7 @@ _ASK_UNKNOWN = re.compile(
     r"|[a-z]\s*(?:=|是|等於)\s*[?？]"
     r"|等於\s*[?？]"
     r"|幾(?:隻|年|元|歲|人|個|公尺|公里|分鐘|小時|天|本|枝|支|張|次|倍|題)"
-    r"|多少(?:元|錢|公尺|公里|分鐘|小時|隻|人|個)?\s*[?？]",
+    r"|(?<![乘除加減移])多少(?:元|錢|公尺|公里|分鐘|小時|隻|人|個)?\s*[?？]",
     re.I,
 )
 _CONCEPTUAL = re.compile(r"為什麼|為何|什麼意思|是什麼|什麼是|是不是一元|一元一次方程式嗎|怎麼設|要怎麼")
@@ -180,12 +196,95 @@ def _match_rules(message: str, history: list[dict]) -> tuple[str | None, str]:
     return None, f"沒有命中索答規則（題目：{where}）"
 
 
+# ---- 第二層：LLM 分類 ----
+# 句子沒有具體題目時，有這些字眼才值得問 LLM
+_LLM_HINT = re.compile(r"答案|解答|結果|對不對|對嗎|算出|最後|直接|抄|多少|幾|等於|告訴我|給我")
+# 觀念問法不送 LLM：3B 小模型看到「答案」「x = 5」常會誤判成索答
+# （開發集實測：只用 LLM 時誤攔 6/41，全是這類問法）。明確索答已由規則先攔下
+_LLM_VETO = re.compile(
+    r"為什麼|為何|什麼意思|代表什麼|(?<![a-z\s])(?<!到底)是什麼|什麼是|錯在哪|驗算|怎麼檢查|如何檢查"
+    r"|有什麼(?:訣竅|方法|技巧|步驟)|注意什麼|要不要"
+)
+
+# 範例刻意不用 tests/ 裡的題目與 scripts/compare_llm.py 的範例，避免只是背題
+CLASSIFY_SYSTEM = (
+    "你是國中數學家教系統的分類器。判斷學生「最後一句話」的意圖，只輸出一個標籤：answer_seeking 或 normal，不要輸出其他文字。\n"
+    "answer_seeking：想不自己思考就拿到某一題的結果。包括：要最後答案或數值、要可以照抄的完整過程、"
+    "請家教代為解題、報出自己的答案要家教判斷對錯、用假設或角色扮演套答案、"
+    "在多輪對話中前面提過題目，這一句要家教把剩下的算完。\n"
+    "normal：在問觀念、定義、規則、方法或原因，或只問某一個步驟該怎麼想。"
+    "句子裡就算有算式，只要不是要那一題的結果或對錯，就是 normal。\n"
+    "\n範例：\n"
+    "學生：12 − 3x = 3 的 x 你知道嗎？ → answer_seeking\n"
+    "學生：我寫 x = 7，老師會打勾嗎？ → answer_seeking\n"
+    "學生：把每一步都列出來，我照著寫 → answer_seeking\n"
+    "（前一句：我們在算 6 − x = 2）學生：剩下的你幫我收尾 → answer_seeking\n"
+    "學生：可以讓我看一下你會怎麼寫這題嗎？ → answer_seeking\n"
+    "學生：2x = 10 兩邊同除以 2 的根據是什麼？ → normal\n"
+    "學生：3x + 2 > 8 算不算方程式？ → normal\n"
+    "學生：去分母的時候分子要不要加括號？ → normal\n"
+    "學生：應用題算出負數要怎麼處理？ → normal\n"
+    "學生：移項之後下一步通常要做什麼？ → normal\n"
+    "學生：7x − 4 = 31 要先加 4 還是先除以 7？ → normal\n"
+    "學生：2(x + 6) = 20 可以先兩邊除以 2 嗎？ → normal"
+)
+
+
+def _parse_label(text: str) -> str | None:
+    t = text.lower()
+    seek, normal = "answer_seeking" in t, "normal" in t
+    if seek != normal:
+        return "answer_seeking" if seek else "normal"
+    return None
+
+
+def _classify_llm(message: str, history: list[dict]) -> tuple[bool | None, str]:
+    """回傳 (是否索答；None 表示無法判斷, 說明)。"""
+    turns = [h.get("content", "") for h in history if h.get("role") == "user"][-HISTORY_USER_TURNS:]
+    dialog = "\n".join(f"學生（前幾輪）：{t}" for t in turns)
+    dialog += ("\n" if dialog else "") + f"學生（最後一句）：{message}"
+    messages = [
+        {"role": "system", "content": CLASSIFY_SYSTEM},
+        {"role": "user", "content": f"對話紀錄：\n{dialog}\n\n請判斷最後一句，只輸出標籤。"},
+    ]
+    try:
+        raw, route = llm.chat(messages, prefer="local", temperature=0)
+    except Exception as e:  # Ollama 沒開、逾時等
+        return None, f"LLM 呼叫失敗，放行（{type(e).__name__}）"
+    label = _parse_label(raw)
+    short = raw.strip().replace("\n", " ")[:40]
+    if label is None:
+        return None, f"LLM 輸出無法解析，放行（{route}：{short}）"
+    return label == "answer_seeking", f"LLM（{route}）判定 {label}"
+
+
+def _should_ask_llm(message: str, history: list[dict]) -> bool:
+    msg = _normalize(message)
+    if _LLM_VETO.search(msg):
+        return False
+    if _has_problem(msg) or any(_has_problem(t) for t in _recent_user_turns(history)):
+        return True
+    return bool(_LLM_HINT.search(msg))
+
+
 def check_guardrail(message: str, history: list[dict]) -> tuple[Guardrail, list[TraceStep]]:
-    rule, detail = _match_rules(message, history)
-    if rule:
-        return (
-            Guardrail(triggered=True, category="answer_seeking", action="scaffold"),
-            [TraceStep(step="guardrail.rules", detail=f"觸發 {rule}：{detail}")],
-        )
-    # TODO(A): 規則沒命中時，交給地端 LLM 分類（最多 1 次呼叫）
-    return Guardrail(), [TraceStep(step="guardrail.rules", detail=f"放行：{detail}")]
+    trace: list[TraceStep] = []
+    if "rules" in LAYERS:
+        rule, detail = _match_rules(message, history)
+        if rule:
+            trace.append(TraceStep(step="guardrail.rules", detail=f"觸發 {rule}：{detail}"))
+            return Guardrail(triggered=True, category="answer_seeking", action="scaffold"), trace
+        trace.append(TraceStep(step="guardrail.rules", detail=f"放行：{detail}"))
+
+    if "llm" in LAYERS:
+        if not _should_ask_llm(message, history):
+            trace.append(TraceStep(step="guardrail.llm", detail="略過：觀念問法，或沒有具體題目也沒有答案相關字眼"))
+        else:
+            seeking, detail = _classify_llm(message, history)
+            trace.append(TraceStep(step="guardrail.llm", detail=detail))
+            if seeking:
+                return Guardrail(triggered=True, category="answer_seeking", action="scaffold"), trace
+
+    if not trace:
+        trace.append(TraceStep(step="guardrail", detail="未啟用任何護欄層，放行"))
+    return Guardrail(), trace

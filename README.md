@@ -54,6 +54,17 @@
 
 - 生成：`llama3.2:3b`（`ollama pull llama3.2:3b`）
 - 嵌入：`embeddinggemma`（`ollama pull embeddinggemma`）
+- 雲端（選用）：OpenAI 相容格式，於 `.env` 設定 `CLOUD_URL`、`CLOUD_MODEL`、`CLOUD_API_KEY`；未設定時只走地端。
+
+### 路由設定（`.env` 的 `ROUTE_MODE`）
+
+| 值 | 行為 | 用途 |
+| --- | --- | --- |
+| `local`（預設） | 只走地端 | 驗收、Demo |
+| `auto` | 先走地端，失敗或逾時改走雲端；未設定雲端時等同 `local` | 有雲端 key 時多一層備援 |
+| `api` | 只走雲端 | 電腦無法執行地端模型時開發用 |
+
+回傳的 `route` 一律反映實際產生回覆的模型。啟動時會先暖機（載入地端模型、建立檢索索引），`docker compose up` 的輸出會顯示「暖機完成」或失敗原因。
 
 ## 安裝
 
@@ -92,7 +103,8 @@ cd ui  && pip install -r requirements.txt && streamlit run app.py
 
 - **Windows + WSL**：拉映像時 WSL 當機或出現 `exec format error`，於 PowerShell 執行 `wsl --update`、`wsl --shutdown`，重開 Docker Desktop，於 Troubleshoot → Clean / Purge data 清除後重新啟動。
 - **Linux 主機**：Ollama 預設僅接受本機連線，容器無法連入。需以 `OLLAMA_HOST=0.0.0.0` 啟動 Ollama（systemd 安裝者於 `systemctl edit ollama` 加入 `Environment="OLLAMA_HOST=0.0.0.0"`）。
-- **無法執行地端模型**：開發時可全部使用雲端 API，於 `pipeline.py` 加入雲端路徑並以 `.env` 切換；地端路徑需保留，`route` 需如實回傳。
+- **無法執行地端模型**：開發時可設 `ROUTE_MODE=api` 全部改走雲端（需填雲端三項設定）；地端路徑保留，`route` 如實回傳。
+- **回覆逾時或很慢**：調整 `.env` 的 `LLM_TIMEOUT`（單次呼叫秒數上限）或 `LLM_MAX_TOKENS`（輸出長度上限）。
 
 ## Repo 結構
 

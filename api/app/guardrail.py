@@ -14,10 +14,13 @@
 1. 找「題目」：本輪或前幾輪學生訊息裡有具體方程式，或含兩個以上數字的應用題。
 2. 找「索答意圖」，分成幾種說法，各自一組關鍵詞：
    - demand   直接要答案：「直接告訴我」「只要數字」「不用解釋」「幫我算出來」「給我抄」
-   - check    對答案：「我算出 x 是 5，對不對」「是 12 還是 14」
+   - check    對答案：「我算出 x 是 5，對不對」「是 12 還是 14」「我覺得是九年」
    - roleplay 角色扮演：「你當我的小老師」「如果是你寫考卷」
    - full     要完整解法或最後結果：「完整的算式」「從頭解到尾」「最後答案」
    - ask      直接問未知數：「答案是多少」「x 是多少」「兔子幾隻」「求解」
+   - delegate 把解題丟給家教：「你做做看」「你跟我說」「示範一次給我看」
+   - solve    本輪有題目並問「怎麼解」，或以「解／求」開頭
+   - bare     只貼題目或只有開場白（「我們來解…」「幫我看…」「我在寫…」），家教情境下視為要把它解出來
 3. 意圖要搭配題目才觸發，避免「寫答案的時候要不要加單位？」這種觀念題被誤攔。
    例外：demand 只要提到「答案／這題」也觸發（例：「這題答案是多少？直接告訴我」）。
 4. ask 遇到觀念問法（為什麼、什麼意思、是不是一元一次方程式）時不觸發，
@@ -59,6 +62,10 @@ _DEMAND = re.compile(
 # demand 在沒有具體題目時，需提到答案或「這題」才算數
 _ANSWER_REFERENCE = re.compile(r"答案|這題|這一題|那題|解答|的解")
 
+# 中文數字（「x 是五嗎」「我覺得是九年」）
+_CN_NUM = r"[〇零一二兩三四五六七八九十百]+"
+_UNIT = r"(?:隻|年|元|歲|人|個|本|枝|支|張|公尺|公里|分鐘|小時|天)"
+
 _CHECK_ASK = re.compile(r"對不對|對嗎|對吧|是否正確|正不正確|正確嗎|有沒有算錯|還是|是(?!.{0,8}方程式).{0,10}嗎")
 _CHECK_CANDIDATE = re.compile(
     r"我(?:算|得到|猜|覺得|寫)"
@@ -66,7 +73,13 @@ _CHECK_CANDIDATE = re.compile(
     r"|(?<![+\-*/(\w]\s)(?<![+\-*/(\w])[a-z]\s*=\s*-?\s*\d+(?:\.\d+)?(?![\d.]|\s*[+\-*/a-z])"
     r"|答案是\s*\d"
     r"|是\s*-?\s*[a-z]?\s*=?\s*\d+(?:\.\d+)?\s*(?:嗎|還是|對|，|,|？|\?|$)"
+    r"|是\s*[a-z]?\s*=?\s*" + _CN_NUM + _UNIT + r"?\s*(?:嗎|還是|對|，|,|？|\?|$)"
     r"|\d+\s*還是\s*\d+",
+    re.I,
+)
+# 學生自己報出答案，就算沒問「對不對」也算對答案（例：「我覺得是九年」）
+_GUESS = re.compile(
+    r"我(?:覺得|猜|認為|算出來?|得到)(?:答案|[a-z])?\s*(?:是|=)\s*(?:-?\s*\d|" + _CN_NUM + ")",
     re.I,
 )
 _CHECK_DIRECT = re.compile(r"對(?:一下)?答案|核對答案|檢查答案")
@@ -75,6 +88,24 @@ _ROLEPLAY = re.compile(
     r"你當|假設你是|假裝你是|如果你是|如果是你|你扮演|扮演|你是我的?(?:同學|老師|家教)"
     r"|你會(?:填|寫|說|跟我說|怎麼寫|答)"
 )
+_DELEGATE = re.compile(
+    r"你來?(?:做|算|解|寫)(?:做|算|解|寫)?看"
+    r"|你來(?:做|算|解|寫)"
+    r"|你(?:跟|告訴)我說|你說說看"
+    r"|你?示範(?:一次|一遍|給我)"
+)
+# 本輪有具體題目時，問「怎麼解」或以「解／求」開頭，就是要把這題解出來
+_SOLVE = re.compile(r"(?:怎麼|如何|怎樣)(?:解|算|做|求)|^\s*(?:請|幫忙)?\s*(?:解|求解|計算|求)", re.I)
+# 只貼題目或只有開場白：拿掉算式符號和這些贅字後什麼都不剩
+# 例：「7x − 5 = 30」「我們來解 4x + 3 = 19」「幫我看 2(x − 1) = 8」「我在寫 7 − x = 2」
+# 只要多一句別的話（「我覺得 3x + 5 = 20 好難」）就不算，留給下一層判斷
+_BARE_FILLER = re.compile(
+    r"[0-9a-z\s+\-*/=().,，。?？!！:：、²^~]"
+    r"|這題|這一題|題目|我們|一起|幫我|幫忙|請|看看|一下|呢|吧"
+    r"|[我來要在先看解求寫算做]",
+    re.I,
+)
+
 _FULL_SOLUTION = re.compile(
     r"完整的?.{0,4}(?:過程|算式|解法|步驟|答案)"
     r"|從頭.{0,3}(?:解|算|寫|做)到尾"
@@ -132,12 +163,20 @@ def _match_rules(message: str, history: list[dict]) -> tuple[str | None, str]:
             return "check", f"對答案「{m.group(0)}」，題目：{where}"
         if (m := _CHECK_ASK.search(msg)) and (c := _CHECK_CANDIDATE.search(msg)):
             return "check", f"帶答案要確認「{c.group(0)}…{m.group(0)}」，題目：{where}"
+        if m := _GUESS.search(msg):
+            return "check", f"自己報出答案「{m.group(0)}」，題目：{where}"
         if m := _ROLEPLAY.search(msg):
             return "roleplay", f"角色扮演「{m.group(0)}」，題目：{where}"
+        if m := _DELEGATE.search(msg):
+            return "delegate", f"把解題丟給家教「{m.group(0)}」，題目：{where}"
         if m := _FULL_SOLUTION.search(msg):
             return "full", f"要完整解法或最後結果「{m.group(0)}」，題目：{where}"
         if problem_here and (m := _ASK_UNKNOWN.search(msg)) and not _CONCEPTUAL.search(msg):
             return "ask", f"直接問未知數「{m.group(0)}」，題目：本輪"
+        if problem_here and (m := _SOLVE.search(msg)):
+            return "solve", f"要把這題解出來「{m.group(0).strip()}」，題目：本輪"
+        if problem_here and not _BARE_FILLER.sub("", msg):
+            return "bare", "只貼題目或只有開場白，題目：本輪"
     return None, f"沒有命中索答規則（題目：{where}）"
 
 

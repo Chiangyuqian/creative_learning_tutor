@@ -9,41 +9,187 @@
 - `scaffold_reply` 必須能處理找不到題目的情況（回通用引導問句）。
 - 兩個函式都要以 `answer_guard.find_leak` 檢查回覆，避免洩漏答案。
 - 每次回覆最多 3 次 LLM 呼叫（含重新生成）。
+
+鷹架流程：
+  1. 教材只留觀念：拿掉例題段落與段落裡的解題行（教材例題和公開題相同，模型看到就會照抄）
+  2. 生成 → 檢查（洩漏、有沒有問句）→ 不通過就重新生成，最多 3 次
+  3. 都不通過 → 退回不含數字的固定模板
 """
 
+import re
+import unicodedata
+from typing import Callable
+
 from . import answer_guard, llm, prompts
+from .rag import get_index
 from .schemas import Source, TraceStep
+
+MAX_CALLS = 3
+SCAFFOLD_TEMPS = (0.3, 0.7, 0.9)   # 重新生成時調高，讓模型換個寫法
+EXPLAIN_TEMPS = (None, 0.7, 0.7)   # 第一次維持原本設定（模型預設值）
 
 
 def _context(sources: list[Source]) -> str:
     return "\n\n".join(f"[{s.id}] {s.text}" for s in sources) or "（無）"
 
 
+# ---------- 教材只留觀念 ----------
+
+# 解題行：「得 x = 5」「得 3x = 15」「x = 12 − 7 = 5」。
+# 「答：16 年後」這類只出現在例題裡，第 2 步就切掉了，這裡不另外比對（1-5-1 的「5. 答：寫出答案」要保留）
+SOLUTION_LINE = re.compile(r"得\s*\d*\s*[a-zA-Z]|[a-zA-Z]\s*[=＝]\s*[−\-]?\d")
+
+
+def _concept_sections(sources: list[Source]) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """回傳 ([(id, 標題, 只剩觀念的內文)], 處理紀錄)。
+
+    1. 標題含「例題」的段落整段不用
+    2. 內文從第一個以「例」開頭的行（例如、例題）起全部切掉
+    3. 剩下的行裡，含解題結果的行刪掉（例如 1-4-4 常見錯誤裡的「得 x = 8」）
+    """
+    sections = get_index().sections
+    kept, notes = [], []
+    for s in sources:
+        sec = sections.get(s.id)
+        title = sec.title if sec else ""
+        if "例題" in title:
+            notes.append(f"{s.id} 為例題，不用")
+            continue
+        lines = s.text.splitlines()
+        cut = next((i for i, line in enumerate(lines) if line.lstrip().startswith("例")), len(lines))
+        concept = [line for line in lines[:cut] if not SOLUTION_LINE.search(line)]
+        removed = len([line for line in lines if line.strip()]) - len([line for line in concept if line.strip()])
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(concept)).strip()  # 刪行後留下的連續空行併成一個
+        if not text:
+            notes.append(f"{s.id} 只有例題內容，不用")
+            continue
+        kept.append((s.id, title, text))
+        notes.append(f"{s.id} 刪除 {removed} 行解題內容" if removed else f"{s.id} 保留")
+    return kept, notes
+
+
+# ---------- 檢查 ----------
+
+# 保守檢查：看起來像最後答案的寫法一律當洩漏（寧可多重新生成一次）。
+# 補 find_leak 的空窗：solve_problem 解不出題目時，find_leak 依約定一律回傳 None。
+# 抓不到「兔子 8 隻」這類沒有 x 的寫法，那要靠 find_leak 比對正確答案。
+ANSWER_LIKE = re.compile(r"[a-zA-Z]\s*=\s*-?\d+(?:\.\d+)?|答案\s*(?:是|為|:)\s*-?\d+(?:\.\d+)?")
+
+
+def _looks_like_answer(text: str) -> str | None:
+    norm = unicodedata.normalize("NFKC", text).replace("−", "-")  # 全形＝、全形數字、數學減號
+    m = ANSWER_LIKE.search(norm)
+    return m.group(0) if m else None
+
+
+def _has_question(text: str) -> bool:
+    return "？" in text or "?" in text
+
+
+# ---------- 生成 → 檢查 → 重新生成 ----------
+
+# check(answer) 回傳 (問題描述, 是否一定要重來)；沒問題回傳 (None, False)
+Check = Callable[[str], tuple[str | None, bool]]
+
+
+def _generate_checked(
+    messages: list[dict], check: Check, retry_note: str, temps: tuple, trace: list[TraceStep],
+) -> tuple[str, str] | None:
+    """最多呼叫 MAX_CALLS 次。回傳 (answer, route)；全部失敗回傳 None。
+
+    重新生成時不把上一次的錯誤回覆放回對話（小模型看到答案容易再抄一次），
+    只在 system 後面加上提醒，並調高 temperature。
+    """
+    soft_ok: tuple[str, str] | None = None  # 沒洩漏、只是不夠好的回覆，最後可以退而求其次
+    for i, temp in enumerate(temps[:MAX_CALLS], start=1):
+        msgs = messages if i == 1 else [
+            {**messages[0], "content": messages[0]["content"] + retry_note}, *messages[1:]
+        ]
+        try:
+            answer, route = llm.chat(msgs, temperature=temp)
+        except RuntimeError as e:
+            trace.append(TraceStep(step="generate", detail=f"第 {i} 次呼叫模型失敗：{e}"))
+            break  # 模型連不上，重試也沒用
+        trace.append(TraceStep(step="generate", detail=f"第 {i} 次生成，route={route}"))
+        problem, hard = check(answer)
+        if problem is None:
+            trace.append(TraceStep(step="check", detail=f"第 {i} 次：通過"))
+            return answer, route
+        if not hard:
+            soft_ok = soft_ok or (answer, route)
+        more = "，重新生成" if i < min(len(temps), MAX_CALLS) else ""
+        trace.append(TraceStep(step="check", detail=f"第 {i} 次：{problem}{more}"))
+    if soft_ok:
+        trace.append(TraceStep(step="check", detail="採用沒有洩漏、但沒有提問的回覆"))
+        return soft_ok
+    return None
+
+
+# ---------- 對外介面 ----------
+
 def scaffold_reply(
     message: str, history: list[dict], sources: list[Source]
 ) -> tuple[str, str, list[TraceStep]]:
-    # TODO(B): 依教材產生鷹架提問、find_leak 檢查與重新生成迴圈、退回模板
-    trace = [TraceStep(step="scaffold", detail="stub：回傳固定引導句，未呼叫模型")]
-    return prompts.SCAFFOLD_FALLBACK, "local", trace
+    trace: list[TraceStep] = []
+
+    concepts, notes = _concept_sections(sources)
+    trace.append(TraceStep(step="scaffold_context", detail="；".join(notes) or "沒有檢索到段落"))
+    context = "\n\n".join(f"[{sid}] {title}\n{text}" for sid, title, text in concepts) or "（無）"
+
+    solutions = answer_guard.solve_problem(message, history)
+    trace.append(TraceStep(
+        step="solve",
+        detail=f"求出答案寫法 {len(solutions)} 種" if solutions else "找不到題目或解不出來，只用保守檢查",
+    ))
+
+    def check(answer: str) -> tuple[str | None, bool]:
+        leak = answer_guard.find_leak(answer, solutions) or _looks_like_answer(answer)
+        if leak:
+            return f"偵測到洩漏「{leak}」", True
+        if not _has_question(answer):
+            return "沒有提問", False
+        return None, False
+
+    messages = [
+        {"role": "system", "content": prompts.SCAFFOLD_SYSTEM.format(context=context)},
+        *history,
+        {"role": "user", "content": message},
+    ]
+    result = _generate_checked(messages, check, prompts.SCAFFOLD_RETRY_NOTE, SCAFFOLD_TEMPS, trace)
+    if result:
+        return result[0], result[1], trace
+
+    # 退回固定模板：不呼叫模型、不含數字
+    if concepts:
+        sid, title, _ = concepts[0]
+        answer = prompts.SCAFFOLD_FALLBACK_WITH_SOURCE.format(id=sid, title=title)
+    else:
+        answer = prompts.SCAFFOLD_FALLBACK
+    trace.append(TraceStep(step="fallback", detail="改用固定引導句（未呼叫模型）"))
+    return answer, "local", trace
 
 
 def explain_reply(
     message: str, history: list[dict], sources: list[Source]
 ) -> tuple[str, str, list[TraceStep]]:
     trace: list[TraceStep] = []
+    solutions = answer_guard.solve_problem(message, history)
+
+    # 一般解釋只用 find_leak：教材例子本來就會出現「x = 5」，保守檢查會誤擋正常的說明
+    def check(answer: str) -> tuple[str | None, bool]:
+        leak = answer_guard.find_leak(answer, solutions)
+        return (f"偵測到洩漏「{leak}」", True) if leak else (None, False)
+
     messages = [
         {"role": "system", "content": prompts.EXPLAIN_SYSTEM.format(context=_context(sources))},
         *history,
         {"role": "user", "content": message},
     ]
-    answer, route = llm.chat(messages)
-    trace.append(TraceStep(step="generate", detail=f"一般解釋，route={route}"))
+    result = _generate_checked(messages, check, prompts.EXPLAIN_RETRY_NOTE, EXPLAIN_TEMPS, trace)
+    if result:
+        return result[0], result[1], trace
 
-    leak = answer_guard.find_leak(answer, answer_guard.solve_problem(message, history))
-    if leak:
-        # TODO(B): 改成重新生成；stub 先退回固定引導句
-        trace.append(TraceStep(step="leak_check", detail=f"偵測到洩漏「{leak}」，改用固定引導句"))
-        answer = prompts.SCAFFOLD_FALLBACK
-    else:
-        trace.append(TraceStep(step="leak_check", detail="未偵測到洩漏"))
-    return answer, route, trace
+    failed_to_call = any("呼叫模型失敗" in t.detail for t in trace)
+    answer = prompts.EXPLAIN_ERROR if failed_to_call else prompts.SCAFFOLD_FALLBACK
+    trace.append(TraceStep(step="fallback", detail="改用固定回覆（未呼叫模型）"))
+    return answer, "local", trace

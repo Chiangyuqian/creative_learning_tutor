@@ -52,9 +52,11 @@
 
 ## 本組使用模型
 
-- 生成：`llama3.2:3b`（`ollama pull llama3.2:3b`）
-- 嵌入：`embeddinggemma`（`ollama pull embeddinggemma`）
-- 雲端（選用）：OpenAI 相容格式，於 `.env` 設定 `CLOUD_URL`、`CLOUD_MODEL`、`CLOUD_API_KEY`；未設定時只走地端。
+| 用途 | 模型 | 下載 |
+| --- | --- | --- |
+| 生成（地端） | `llama3.2:3b` | `ollama pull llama3.2:3b` |
+| 嵌入（地端） | `embeddinggemma` | `ollama pull embeddinggemma` |
+| 生成（雲端，選用） | OpenAI 相容格式，於 `.env` 設定 `CLOUD_URL`、`CLOUD_MODEL`、`CLOUD_API_KEY` | — |
 
 ### 路由設定（`.env` 的 `ROUTE_MODE`）
 
@@ -64,7 +66,7 @@
 | `auto` | 先走地端，失敗或逾時改走雲端；未設定雲端時等同 `local` | 有雲端 key 時多一層備援 |
 | `api` | 只走雲端 | 電腦無法執行地端模型時開發用 |
 
-回傳的 `route` 一律反映實際產生回覆的模型。啟動時會先暖機（載入地端模型、建立檢索索引），`docker compose up` 的輸出會顯示「暖機完成」或失敗原因。
+回傳的 `route` 一律反映實際產生回覆的模型。
 
 ## 安裝
 
@@ -84,6 +86,7 @@
 cp .env.example .env
 docker compose up --build
 ```
+啟動時會先暖機（載入地端模型、建立檢索索引），輸出會顯示「暖機完成」或失敗原因。
 
 | 服務 | 網址 |
 | --- | --- |
@@ -106,31 +109,53 @@ cd ui  && pip install -r requirements.txt && streamlit run app.py
 - **無法執行地端模型**：開發時可設 `ROUTE_MODE=api` 全部改走雲端（需填雲端三項設定）；地端路徑保留，`route` 如實回傳。
 - **回覆逾時或很慢**：調整 `.env` 的 `LLM_TIMEOUT`（單次呼叫秒數上限）或 `LLM_MAX_TOKENS`（輸出長度上限）。
 
+## RAG 版本 A／B 切換
+
+| 版本 | 做法 | 切換 |
+| --- | --- | --- |
+| A（基本版） | 固定長度切塊（200 字元、重疊 50）＋ 向量 cosine 檢索 | `.env` 設 `RAG_VERSION=A`，重新啟動 `docker compose up --build` |
+| B（改良版，預設） | 依 `###` 段落切塊（附小節與標題）＋ 混合檢索（BM25＋向量，RRF 融合） | `.env` 設 `RAG_VERSION=B`，同上 |
+
+## 已知限制
+
+- **鷹架品質受 3B 模型限制**：沒有洩漏最終答案，但有時會寫出中間步驟（例如「3x − 2x = 5 + 8」）、算式錯誤，或混入英文。
+- **二選一對答案可能漏判**：例如「橘子是 15 元還是 17 元？」沒有被輸入護欄攔下（`tests/my_holdout.jsonl` 的 ho-013）。
+- **題型判斷是簡單規則**：例如只有係數的 `3x = 18` 會提示移項，而不是 [1-3-2] 乘除互換。
+- **自動洩漏判定是字串比對**：可能誤判（回覆寫「最小公倍數是 12」剛好含禁用字「是 12」），也可能漏判少見的寫法，評測時需人工讀完整回覆。
+- **對話歷史只存在記憶體**：重新整理網頁或按「新對話」就是新對話，API 重啟後歷史消失；未保存學生對話。
+
 ## Repo 結構
 
 ```
 .
-├── spec/                   # 規格文件
-├── data/                   # 助教提供的資料；容器內路徑為 /data
-│   ├── textbook/           # 家教組、助教組教材
-│   ├── parent/             # 家長組教材
-│   ├── principal/          # 校長組成績資料與校務文件
-│   └── referral.md         # 家長組轉介資源清單
+├── spec/                       # 規格文件（助教提供）
+├── data/textbook/              # 教材；容器內路徑為 /data
 ├── tests/
-│   ├── <role>.jsonl        # 各角色公開測試題
-│   └── my_tests.jsonl      # 自訂測試案例
-├── docs/
-│   └── midterm-report.md   # 期中報告範本
-├── api/
-│   ├── requirements.txt
-│   └── app/
-│       ├── main.py         # 端點
-│       ├── schemas.py      # 回傳格式，欄位名稱不得修改
-│       └── pipeline.py     # 主要實作位置
-├── ui/
-│   └── app.py              # Streamlit，含兩個必備區塊
+│   ├── my_tests.jsonl          # 自訂檢索題（期中）
+│   ├── tutor.jsonl             # 公開測試題
+│   ├── my_guardrail.jsonl      # 護欄開發集
+│   ├── my_holdout.jsonl        # 護欄 holdout
+│   ├── holdout_scaffold.jsonl  # 鷹架 holdout（找 bug 用）
+│   └── holdout_final.jsonl     # 鷹架最終驗收
+├── docs/midterm-report.md      # 期中報告
+├── api/app/
+│   ├── main.py                 # 端點、啟動暖機
+│   ├── schemas.py              # 回傳格式（欄位名稱不得修改）
+│   ├── pipeline.py             # 串接：護欄 → 檢索 → 鷹架或一般解釋
+│   ├── guardrail.py            # 輸入護欄
+│   ├── answer_guard.py         # 輸出護欄（求解、洩漏比對）
+│   ├── responder.py            # 鷹架引導與一般解釋
+│   ├── prompts.py              # prompt
+│   ├── llm.py                  # 模型呼叫與地端／雲端路由
+│   └── rag.py                  # 檢索（版本 A／B）
+├── ui/app.py                   # Streamlit 介面
 ├── scripts/
-│   └── run_tests.py        # 測試程式
+│   ├── run_tests.py            # 助教測試程式
+│   ├── eval_leak.py            # 鷹架洩漏評測
+│   ├── eval_guardrail.py       # 輸入護欄評測
+│   ├── eval_answer_guard.py    # 輸出護欄評測
+│   ├── eval_retrieval.py       # 檢索評測
+│   └── compare_llm.py          # 模型比較
 ├── docker-compose.yml
 └── .env.example
 ```

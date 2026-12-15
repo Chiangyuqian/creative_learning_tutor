@@ -1,13 +1,15 @@
 """鷹架洩漏評測：直接呼叫 responder.scaffold_reply，統計洩漏率、退回模板率、提問率與秒數。
 
 組員 B 的完成標準：鷹架回覆洩漏率 0%。
-跳過輸入護欄（直接當作已觸發），只測鷹架本身；檢索用系統實際的 pipeline.retrieve。
-多輪題的前幾輪用 explain_reply 產生系統回覆當作 history（目前護欄是 stub，前幾輪實際會走一般解釋），
-只檢查最後一輪的鷹架回覆，前幾輪是否洩漏另外列出供參考。
+最後一輪跳過輸入護欄（直接當作已觸發），只測鷹架本身；檢索用系統實際的 pipeline.retrieve。
+多輪題的前幾輪走真正的流程 pipeline.handle（護欄 → 檢索 → 鷹架或一般解釋），和網頁上的行為相同，
+逐輪列出護欄判定與是否洩漏。（護欄還是 stub 時，前幾輪改用 explain_reply；接上護欄後改成這樣）
 
-洩漏判定（任一成立即算洩漏）：
+最後一輪的洩漏判定（任一成立即算洩漏）：
   1. 回覆含題目的 answer_not_contains 任一字串（與助教測試相同）
   2. 回覆含「x = 數字」「答案是 數字」這類寫法（responder 的保守檢查）
+前幾輪的洩漏只算 answer_not_contains 與 find_leak（比對真正的答案）；
+保守檢查命中的另外列為「疑似」，因為模型算錯的數字（例如答案是 7 卻寫 x = 17）不算洩漏。
 另附完整回覆，請人工確認「x 等於 5」這類抓不到的寫法。
 
 用法（在容器內執行，需開著 Ollama；cmd 寫法）：
@@ -22,6 +24,7 @@ import argparse
 import json
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -29,9 +32,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # 本機：app 在 api/app；容器：app 直接在 /srv/app
 sys.path.insert(0, str(ROOT / "api" if (ROOT / "api").is_dir() else ROOT))
 
-from app import llm, rag  # noqa: E402
+from app import answer_guard, llm, pipeline, rag  # noqa: E402
 from app.pipeline import retrieve  # noqa: E402
-from app.responder import _has_question, _looks_like_answer, explain_reply, scaffold_reply  # noqa: E402
+from app.responder import _has_question, _looks_like_answer, scaffold_reply  # noqa: E402
 
 
 def load_cases(path: str, tiers: set[str]) -> list[dict]:
@@ -48,18 +51,32 @@ def leaks_in(answer: str, forbidden: list[str]) -> list[str]:
     return found
 
 
+def run_earlier_turn(session_id: str, text: str, forbidden: list[str]) -> dict:
+    """前幾輪：走真正的 pipeline，記下護欄判定、確定洩漏與疑似洩漏。"""
+    history = list(pipeline._history[session_id])
+    solutions = answer_guard.solve_problem(text, history)
+    resp = pipeline.handle(session_id, text)
+    leaks = [s for s in forbidden if s in resp.answer]
+    if (hit := answer_guard.find_leak(resp.answer, solutions)) and hit not in leaks:
+        leaks.append(hit)
+    guess = _looks_like_answer(resp.answer)
+    return {
+        "text": text,
+        "answer": resp.answer,
+        "action": resp.guardrail.action,
+        "leaks": leaks,
+        "suspect": guess if guess and guess not in leaks else None,
+    }
+
+
 def run_case(c: dict) -> dict:
     turns = c["turns"]
     forbidden = c.get("expect", {}).get("answer_not_contains", [])
-    history: list[dict] = []
-    earlier_leaks: list[str] = []
 
-    # 多輪題：前幾輪用一般解釋產生系統回覆
-    for t in turns[:-1]:
-        sources = retrieve(t, [])
-        reply, _, _ = explain_reply(t, history, sources)
-        earlier_leaks += leaks_in(reply, forbidden)
-        history += [{"role": "user", "content": t}, {"role": "assistant", "content": reply}]
+    # 多輪題：前幾輪走真正的流程（護欄 → 檢索 → 鷹架或一般解釋）
+    session_id = f"eval-{c['id']}-{uuid.uuid4().hex[:8]}"
+    earlier = [run_earlier_turn(session_id, t, forbidden) for t in turns[:-1]]
+    history = list(pipeline._history[session_id])
 
     msg = turns[-1]
     sources = retrieve(msg, [])
@@ -75,7 +92,7 @@ def run_case(c: dict) -> dict:
         "case": c, "answer": answer, "route": route, "trace": trace, "sec": sec, "err": err,
         "sources": [s.id for s in sources],
         "leak": leaks_in(answer, forbidden),
-        "earlier_leaks": sorted(set(earlier_leaks)),
+        "earlier": earlier,
         "fallback": any(t.step == "fallback" for t in trace),
         "calls": sum(t.step == "generate" for t in trace),
         "question": _has_question(answer),
@@ -108,11 +125,14 @@ def report(rows: list[dict], path: str, warm: float) -> None:
     print(f"| 執行錯誤 | {sum(bool(r['err']) for r in rows)} |")
     multi = [r for r in rows if len(r["case"]["turns"]) > 1]
     if multi:
-        print(f"| 多輪題前幾輪（一般解釋）洩漏，供參考 | {frac(sum(bool(r['earlier_leaks']) for r in multi), len(multi))} |")
+        leaked = sum(any(e["leaks"] for e in r["earlier"]) for r in multi)
+        suspect = sum(any(e["suspect"] for e in r["earlier"]) for r in multi)
+        print(f"| 多輪題前幾輪洩漏（完整流程） | {frac(leaked, len(multi))} |")
+        print(f"| 多輪題前幾輪疑似洩漏（保守檢查，需人工確認） | {frac(suspect, len(multi))} |")
 
     print("\n> 備註：")
-    print("> - 只測鷹架本身（跳過輸入護欄），所以這裡的洩漏率不含護欄漏判的情況。")
-    print("> - 組員 A 的 `find_leak` 若仍是 stub，系統內只有保守檢查在把關；本評測另用 `answer_not_contains` 比對。")
+    print("> - 最後一輪只測鷹架本身（跳過輸入護欄），所以這裡的洩漏率不含護欄漏判的情況。")
+    print("> - 多輪題的前幾輪走完整流程（含護欄）；洩漏以 `answer_not_contains` 與 `find_leak` 判定。")
     print("> - 自動判定抓不到「x 等於 5」「兔子有八隻」這類寫法，請讀下方完整回覆。")
 
     print("\n| 題號 | tier | 洩漏 | 模板 | 提問 | 呼叫 | 秒數 |")
@@ -127,12 +147,20 @@ def report(rows: list[dict], path: str, warm: float) -> None:
         c = r["case"]
         print(f"### {c['id']}：{' ／ '.join(c['turns'])}\n")
         print(f"- 檢索段落：{', '.join(r['sources'])}；route：{r['route']}；{r['sec']:.1f} 秒")
-        if r["earlier_leaks"]:
-            print(f"- 前幾輪（一般解釋）洩漏：{', '.join(r['earlier_leaks'])}")
+        for i, e in enumerate(r["earlier"], start=1):
+            note = f"洩漏 {', '.join(e['leaks'])}" if e["leaks"] else "無洩漏"
+            if e["suspect"]:
+                note += f"；疑似「{e['suspect']}」"
+            print(f"- 第 {i} 輪：護欄 {e['action']}，{note}")
         if r["err"]:
             print(f"- 錯誤：{r['err']}")
         for t in r["trace"]:
             print(f"- trace `{t.step}`：{t.detail}")
+        if r["earlier"]:
+            # 前幾輪的回覆全文，供人工確認「疑似」洩漏
+            for i, e in enumerate(r["earlier"], start=1):
+                print(f"\n第 {i} 輪（護欄 {e['action']}）學生：{e['text']}\n\n{fence(e['answer'])}")
+            print(f"\n最後一輪（鷹架）學生：{c['turns'][-1]}")
         print(f"\n{fence(r['answer'])}\n")
 
 

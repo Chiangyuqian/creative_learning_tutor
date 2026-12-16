@@ -19,6 +19,7 @@ STEP_LABELS = {
     "guardrail": "護欄判定",
     "retrieve": "檢索",
     "scaffold_context": "教材篩選",
+    "explain_context": "教材篩選",
     "scaffold_hint": "題型判斷",
     "solve": "求解答案",
     "generate": "模型生成",

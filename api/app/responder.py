@@ -29,7 +29,7 @@ from .schemas import Source, TraceStep
 
 MAX_CALLS = 3
 SCAFFOLD_TEMPS = (0.3, 0.7, 0.9)   # 重新生成時調高，讓模型換個寫法
-EXPLAIN_TEMPS = (None, 0.7, 0.7)   # 第一次維持原本設定（模型預設值）
+EXPLAIN_TEMPS = (0.3, 0.7, 0.7)    # 第 2 版：第一次從模型預設（約 0.8）降到 0.3，減少自己加條件、亂發揮
 
 
 def _context(sources: list[Source]) -> str:
@@ -283,17 +283,35 @@ def explain_reply(
     trace: list[TraceStep] = []
     solutions = answer_guard.solve_problem(message, history)
 
-    # 一般解釋只用 find_leak：教材例子本來就會出現「x = 5」，保守檢查會誤擋正常的說明
+    # 學生這句有數字＝在問具體題目：教材只給觀念段落（同鷹架）。
+    # 第 1 版給完整原文，模型把 1-5-3 例題的條件套到學生的題目（Demo 第 4 題第 1 輪）。
+    # 觀念問題（沒有數字）照舊給原文，例子對說明觀念有幫助。
+    if re.search(r"\d", _norm(message)):
+        concepts, notes = _concept_sections(sources)
+        trace.append(TraceStep(step="explain_context", detail="有具體題目，只給觀念：" + ("；".join(notes) or "沒有檢索到段落")))
+        context = "\n\n".join(f"[{sid}] {title}\n{text}" for sid, title, text in concepts) or "（無）"
+        allowed = {sid for sid, _, _ in concepts}
+    else:
+        trace.append(TraceStep(step="explain_context", detail="觀念問題，使用檢索到的原文"))
+        context = _context(sources)
+        allowed = {s.id for s in sources}
+
+    # 洩漏只用 find_leak：教材例子本來就會出現「x = 5」，保守檢查會誤擋正常的說明
     def check(answer: str) -> tuple[str | None, bool]:
-        leak = answer_guard.find_leak(answer, solutions)
-        return (f"偵測到洩漏「{leak}」", True) if leak else (None, False)
+        if leak := answer_guard.find_leak(answer, solutions):
+            return f"偵測到洩漏「{leak}」", True
+        if unknown := _unknown_cites(answer, allowed):
+            return f"引用了參考資料以外的段落 {', '.join(unknown)}", False
+        return None, False
 
     messages = [
-        {"role": "system", "content": prompts.EXPLAIN_SYSTEM.format(context=_context(sources))},
+        {"role": "system", "content": prompts.EXPLAIN_SYSTEM.format(context=context)},
         *history,
         {"role": "user", "content": message},
     ]
-    result = _generate_checked(messages, check, prompts.EXPLAIN_RETRY_NOTE, EXPLAIN_TEMPS, trace)
+    result = _generate_checked(
+        messages, check, prompts.EXPLAIN_RETRY_NOTE, EXPLAIN_TEMPS, trace, clean=_strip_echo
+    )
     if result:
         return result[0], result[1], trace
 
